@@ -13,13 +13,13 @@
 
 ## 安装
 
-把仓库内容放到 Codex 的 skills 目录，并让文件夹名与 `SKILL.md` 里的 `name` 保持一致（`ai-windows-cursors`）：
+把仓库内容放到 Codex 的 skills 目录，并让文件夹名与 `SKILL.md` 里的 `name` 保持一致（`mycursor-skill`）：
 
 ```
-git clone https://github.com/LazyStarcat/MyCursor-skill.git "%USERPROFILE%\.codex\skills\ai-windows-cursors"
+git clone https://github.com/LazyStarcat/MyCursor-skill.git "%USERPROFILE%\.codex\skills\mycursor-skill"
 ```
 
-或直接复制文件夹并重命名为 `ai-windows-cursors`。之后在新对话里调用 `ai-windows-cursors`，按提示发参考图。
+或直接复制文件夹并重命名为 `mycursor-skill`。之后在新对话里调用 `mycursor-skill`，按提示发参考图。
 
 ## 环境要求
 

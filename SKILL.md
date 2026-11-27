@@ -1,9 +1,9 @@
 ---
-name: ai-windows-cursors
+name: mycursor-skill
 description: Turn a user's reference image into a coordinated set of static Windows mouse cursors, preview them for approval, then apply or restore the current user's pointer settings. Use for requests to design or install a custom Windows cursor theme from an image.
 ---
 
-# AI Windows cursors
+# MyCursor-skill
 
 Create a usable static pointer set from a reference image. Keep visual approval separate from changing Windows settings.
 
