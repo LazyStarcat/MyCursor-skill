@@ -37,14 +37,18 @@ git clone https://github.com/LazyStarcat/MyCursor-skill.git "%USERPROFILE%\.code
 
 | 脚本 | 用途 |
 | --- | --- |
+| `scripts/compose.py` | 把任意尺寸/位置的形象 PNG 归一化到 256 画布，固定热点：`python scripts/compose.py raw/Wait.png theme/Wait.png --anchor 18,22 --fill 0.8`。主体放不下会报错并给出溢出像素 |
 | `scripts/png_to_cur.py` | 单张 PNG 画布转多尺寸 32 位静态 `.cur`：`python scripts/png_to_cur.py in.png out.cur --hotspot 18,22 --sizes 32,48,96,128,256`。`--hotspot` 用源画布像素坐标，脚本按每层自动换算；`--size 48` 是单尺寸简写 |
 | `scripts/apply_cursors.py` | `apply <绝对路径 manifest.json> --confirmed` 应用并备份；`restore <备份 json>` 还原 |
+
+生成不是一次出 15 张：一张最多 4 个状态（2×2），分 4 批，第一批先定方向；`Arrow` 直接用你上传的原图，落位由 `compose.py` 统一，所以模型把角色画在画面哪个角落都不会影响热点。
 
 `manifest.json` 的键见 `SKILL.md` 的「Standard roles」表，只写你确认过的角色。
 
 ## 已验证范围
 
 - 多尺寸 CUR 生成与校验已用合成测试图验证：一次导出 5 层（32/48/96/128/256），每层热点按画布坐标等比换算，Pillow 能正常回读，`apply_cursors.py` 的校验通过，热点越界的坏文件会被拒绝。
+- `compose.py` 已验证落位不变性：同一形象分别按「紧贴画布」和「小尺寸偏右下」两种画法生成，归一化后边界框与热点完全一致（掩膜 IoU 0.991）；主体放不下时按溢出像素报错而不是静默裁切。
 - 尚未用真实参考图生成过 15 个表情的完整主题，也尚未在本机实际应用过。第一次真机应用建议先只做 `Arrow` 和 `Wait` 两个角色，确认大小、遮挡和精度能接受，再补齐整套。
 - 指针实际显示大小由 Windows 的指针大小设置决定，系统会挑最接近的层再缩放；部分应用和游戏自绘指针，可能不跟随或直接忽略大图指针。
 - 单击、双击的独立视觉特效需要常驻程序，不属于 Windows 静态系统指针，本 Skill 不覆盖。

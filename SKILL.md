@@ -17,11 +17,33 @@ description: Turn a user's reference image into a coordinated set of large, imag
 
 1. 用户没给参考图就先要一张。只问影响结果的问题。说明 Windows 指针角色是状态（文本、链接、移动、缩放、忙），单击/双击特效需要常驻程序，不在本 Skill 范围。
 2. 定形象与热点：选好形象本体在画布里的位置和朝向，把热点落在形象的尖端或指向点上（见下节）。这一步定死之后再画 15 张，否则后面每一张都要重调。
-3. 生成 15 个角色的透明 PNG：同一形象、同一光照、同一比例，只改表情与道具。表情在 32px 下要能分辨——五官夸张、特征至少 2px、深浅背景都要有对比。
-4. 出验收图：每个角色给 32px 实际尺寸、96px、以及放大细节；浅底和深底各一版；标出热点十字和主体覆盖区。等用户确认或提出修改。**图片确认不等于同意应用**，应用前单独确认。
-5. 导出：`python scripts/png_to_cur.py <png> <out.cur> --hotspot x,y --sizes 32,48,64,96,128,256`。`--hotspot` 用源画布像素坐标，脚本按每层自动换算。需要 Pillow（`python -m pip install Pillow`）。
-6. 应用：`python scripts/apply_cursors.py apply <绝对 manifest.json 路径> --confirmed`，只在用户明确同意后执行。报告备份路径。
-7. 需要时 `python scripts/apply_cursors.py restore <备份 json>` 还原。主题生效期间不要删指针文件。
+3. 分批生成，**一张不超过 4 个状态**（见「批量生成策略」）。先把第一批（基准形象 + 3 个情绪跨度最大的状态）拿给用户看方向，方向对了再补其余批次。
+4. 落位归一化：模型只负责形象和表情，不管画布坐标。每张产出用 `scripts/compose.py` 按固定锚点放进 256 画布，热点因此逐张一致。
+5. 出验收图：每个角色给 32px 实际尺寸、96px、以及放大细节；浅底和深底各一版；标出热点十字和主体覆盖区。等用户确认或提出修改。**图片确认不等于同意应用**，应用前单独确认。
+6. 导出：`python scripts/png_to_cur.py <png> <out.cur> --hotspot x,y --sizes 32,48,64,96,128,256`。`--hotspot` 用源画布像素坐标，脚本按每层自动换算。需要 Pillow（`python -m pip install Pillow`）。
+7. 应用：`python scripts/apply_cursors.py apply <绝对 manifest.json 路径> --confirmed`，只在用户明确同意后执行。报告备份路径。
+8. 需要时 `python scripts/apply_cursors.py restore <备份 json>` 还原。主题生效期间不要删指针文件。
+
+## 批量生成策略
+
+15 个角色里 `Arrow` 直接用用户上传的原图（只做落位归一化），需要生成的只有 14 个。**不要一次生成全部，也不要一次 12 个铺成一张大网格。**
+
+- 一次一张，每张最多 4 个状态（2×2 网格）。生成分辨率 ≥1024，让每格 ≥512px，压到 256 画布还有余量；4×4 的大图每格只剩 256px，正好卡在下限。
+- 模型最弱的是「数量与一一对应」：格子越多，越容易漏画、两个状态共用一个表情、或者把 15 个画成 15 个不同角色。4 格还能一眼扫完并逐格比对。
+- 第一批用「基准形象 + `Wait`（最急躁）+ `No`（最拒绝）+ `IBeam`（最收敛）」四格，情绪跨度最大，方向对错一次就看得出来。方向不对只损失一张。
+- 之后每一批都把基准形象图作为参考图（image reference / img2img）一起喂进去，prompt 里只写这一批的表情差异；不要靠文字描述去重建角色。
+- 某一格不合格，只重画那一格或那一批，不要重做整套。整张 12/15 格的图里只要有一格崩，整张都得作废。
+- 生图时不要让它画网格线、序号、文字标签——会串进图里，也会干扰裁切。标签由验收图另外叠。
+- 格子内位置有偏差是正常的：`compose.py` 会按形象边界框重新落位，所以格内偏移不影响最终热点。
+
+```bash
+# 单个状态：主体任意尺寸/位置 → 固定 256 画布与热点
+python scripts/compose.py raw/Wait.png theme/Wait.png --anchor 18,22 --fill 0.8
+# 热点在主体中心（如 SizeAll）：--subject-anchor 0.5,0.5
+# 主体压到热点附近时降低不透明度：--opacity 0.9
+```
+
+`--anchor` 与 `--sizes` 的坐标是同一套画布像素；`compose.py` 在主体放不下时会直接报错并给出溢出像素，而不是偷偷裁掉或挪动热点。
 
 ## 热点与遮挡
 
@@ -83,6 +105,7 @@ description: Turn a user's reference image into a coordinated set of large, imag
 
 ## 导出说明
 
+- 顺序固定：生图产出（任意尺寸/位置）→ `compose.py` 归一化成 256 画布 → `png_to_cur.py` 写多层 `.cur`。跳过 `compose.py` 会让热点随模型摆位乱飘。
 - 单层最大 256px，`--sizes` 按需给；层数越多文件越大，一般 32/48/96/128/256 够用。
 - 每层都是 32 位 RGBA DIB，脚本不写 PNG 压缩层——Windows 对 CUR 里的 PNG 支持不稳。
 - 不要用改后缀的方式把 PNG 当 CUR。
