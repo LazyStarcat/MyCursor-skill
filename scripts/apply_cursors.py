@@ -28,21 +28,25 @@ def require_windows():
 
 def validate_cur(path: Path) -> None:
     data = path.read_bytes()
-    if len(data) < 62:
+    if len(data) < 22:
         raise ValueError(f"Invalid or incomplete CUR file: {path}")
     reserved, kind, count = struct.unpack_from("<HHH", data)
-    if (reserved, kind, count) != (0, 2, 1):
-        raise ValueError(f"Expected one static CUR image: {path}")
-    width, height, _, _, x, y, length, offset = struct.unpack_from("<BBBBHHII", data, 6)
-    width = width or 256
-    height = height or 256
-    if width != height or x >= width or y >= height:
-        raise ValueError(f"Invalid dimensions or hotspot: {path}")
-    if offset < 22 or length < 40 or offset + length > len(data):
-        raise ValueError(f"Invalid CUR image offset: {path}")
-    header_size, dib_width, dib_height, planes, bits = struct.unpack_from("<IiiHH", data, offset)
-    if header_size != 40 or dib_width != width or dib_height != height * 2 or planes != 1 or bits != 32:
-        raise ValueError(f"Expected a 32-bit static CUR bitmap: {path}")
+    if (reserved, kind) != (0, 2) or count < 1:
+        raise ValueError(f"Expected a static CUR file: {path}")
+    header_end = 6 + 16 * count
+    if len(data) < header_end:
+        raise ValueError(f"Truncated CUR directory: {path}")
+    for index in range(count):
+        width, height, _, _, x, y, length, offset = struct.unpack_from("<BBBBHHII", data, 6 + 16 * index)
+        width = width or 256
+        height = height or 256
+        if width != height or x >= width or y >= height:
+            raise ValueError(f"Invalid dimensions or hotspot in image {index}: {path}")
+        if offset < header_end or length < 40 or offset + length > len(data):
+            raise ValueError(f"Invalid CUR image offset in image {index}: {path}")
+        header_size, dib_width, dib_height, planes, bits = struct.unpack_from("<IiiHH", data, offset)
+        if header_size != 40 or dib_width != width or dib_height != height * 2 or planes != 1 or bits != 32:
+            raise ValueError(f"Expected a 32-bit static CUR bitmap in image {index}: {path}")
 
 
 def load_manifest(path: Path) -> dict[str, Path]:

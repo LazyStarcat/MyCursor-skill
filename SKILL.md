@@ -1,24 +1,95 @@
 ---
 name: mycursor-skill
-description: Turn a user's reference image into a coordinated set of static Windows mouse cursors, preview them for approval, then apply or restore the current user's pointer settings. Use for requests to design or install a custom Windows cursor theme from an image.
+description: Turn a user's reference image into a coordinated set of large, image-first Windows mouse cursors where every pointer state shows its own expression, preview them for approval, then apply or restore the current user's pointer settings. Use for requests to build a character-style Windows cursor theme from an image.
 ---
 
 # MyCursor-skill
 
-Create a usable static pointer set from a reference image. Keep visual approval separate from changing Windows settings.
+把参考图扩展成一个「有情绪的形象」，而不是一把小箭头。图像本身就是主体：比普通指针大、占满画面；每个状态演一个表情；正常选择永远保持用户上传的原图。
+
+## 三条硬规则
+
+1. **图像优先。** 画布 256×256，形象占画布约 70%–80%；在 96/128 层上主体约为经典 32px 箭头的 3–4 倍。指针的「箭头感」由热点位置和小尖端提供，不靠缩小图像。
+2. **一态一表情。** `Arrow` 原图零改动，作为整套的基准形象；其余状态在同一形象上改表情、加道具。轮廓、配色、光照、朝向、体型比例全程一致，只让情绪和姿态变。
+3. **只有热点是点击点。** 形象从热点向外生长，热点周围留空，绝不用主体压住用户要点的东西。大图指针最容易死在这一条。
 
 ## Workflow
 
-1. If the user has not supplied a reference image, ask them to send one. Ask only for design choices that materially affect the result. Explain that Windows pointer roles are states such as text, link, move, and resize. A distinct single-click or double-click visual effect requires a separate running program and is outside this static skill.
-2. Derive a consistent visual language from the image. Generate transparent PNGs for the roles below. Keep silhouettes recognizable at 32–64 px, with enough contrast on both light and dark backgrounds. Do not shrink the whole reference image into each pointer. For text selection, keep a clear I-beam; for resizing, preserve direction; for unavailable, make the prohibition clear.
-3. Provide a contact sheet showing every role at actual size on light and dark backgrounds, plus enlarged detail. Label each role and mark its hotspot. Ask for approval or requested revisions. Do not convert and apply until the user approves the final images. Image approval authorizes the agreed current-user pointer change; if the user only approves the art, ask before application.
-4. Put approved, square transparent PNGs in a durable theme folder and create `manifest.json` from the example below. Choose one hotspot per role; an arrow's hotspot is its tip, an I-beam's is its central text insertion point, symmetric resize/move cursors use their center. Keep each hotspot inside the bitmap. Run `scripts/png_to_cur.py` for each role. It requires Pillow (`python -m pip install Pillow` if absent). Find an available Python executable first; `python` might not be on PATH. Check the generated `.cur` files and manifest against the approved preview.
-5. On Windows, run `python scripts/apply_cursors.py apply <absolute manifest.json path> --confirmed` after the user's application approval. The script validates files, saves the current user's affected registry values under LocalAppData, copies the approved cursors to a durable location, applies only the listed roles, and reloads system cursors. Report the backup path. Confirm in Mouse Properties > Pointers and by observing representative roles in use. Some applications draw their own pointers and may not follow the system theme.
-6. If requested, restore with `python scripts/apply_cursors.py restore <absolute backup.json path>`. Verify representative roles again. Never delete the durable cursor files while the theme is active.
+1. 用户没给参考图就先要一张。只问影响结果的问题。说明 Windows 指针角色是状态（文本、链接、移动、缩放、忙），单击/双击特效需要常驻程序，不在本 Skill 范围。
+2. 定形象与热点：选好形象本体在画布里的位置和朝向，把热点落在形象的尖端或指向点上（见下节）。这一步定死之后再画 15 张，否则后面每一张都要重调。
+3. 生成 15 个角色的透明 PNG：同一形象、同一光照、同一比例，只改表情与道具。表情在 32px 下要能分辨——五官夸张、特征至少 2px、深浅背景都要有对比。
+4. 出验收图：每个角色给 32px 实际尺寸、96px、以及放大细节；浅底和深底各一版；标出热点十字和主体覆盖区。等用户确认或提出修改。**图片确认不等于同意应用**，应用前单独确认。
+5. 导出：`python scripts/png_to_cur.py <png> <out.cur> --hotspot x,y --sizes 32,48,64,96,128,256`。`--hotspot` 用源画布像素坐标，脚本按每层自动换算。需要 Pillow（`python -m pip install Pillow`）。
+6. 应用：`python scripts/apply_cursors.py apply <绝对 manifest.json 路径> --confirmed`，只在用户明确同意后执行。报告备份路径。
+7. 需要时 `python scripts/apply_cursors.py restore <备份 json>` 还原。主题生效期间不要删指针文件。
+
+## 热点与遮挡
+
+| 角色 | 热点落点 | 主体怎么摆 |
+| --- | --- | --- |
+| Arrow | 伸出的指尖或小箭头尖 | 身体向右下生长，热点左上留空 |
+| IBeam | 竖梁中点 | 竖梁 2–3px 贯穿行高，脸放在梁的侧上方，不压字符行 |
+| Crosshair | 准星中心 | 准星细且亮，脸部外扩 |
+| SizeNS / SizeWE / SizeNWSE / SizeNESW | 方向脊线端点或中心 | 脊线必须一眼看出方向，表情跟着用力方向绷 |
+| SizeAll | 中心 | 双臂张开抱举 |
+| Hand | 指向点 | 抬手或手指明确朝向 |
+| UpArrow | 箭尖或中心 | 向上仰角 |
+| Help / AppStarting / Wait / No / NWPen | 默认左上尖端（与 Arrow 一致，便于互换） | 与 Arrow 同姿态，只改表情和道具 |
+
+- 热点周围约 24px 内保持通透：镂空或 80%–92% 不透明度；满不透明的部分放到主体外缘。
+- 半透明不能用在热点本身，否则用户看不清落点。
+- 同一套主题所有层共用同一组热点比例，不要逐层手调。
+
+## 状态与表情
+
+| 角色 | 表情 | 道具 / 构图 |
+| --- | --- | --- |
+| Arrow | 原图，零改动 | 无。这是基准形象，不要加任何东西 |
+| Help | 睁大眼、歪头 | 头顶「?」 |
+| AppStarting | 半眯眼、若有所思 | 「…」气泡或小齿轮 |
+| Wait | 皱眉、张嘴催促 | 汗滴、怒气线，身体前倾 |
+| Crosshair | 眯眼瞄准 | 十字准星 |
+| IBeam | 抿嘴、端着的平静 | 细竖梁，别搞成武器 |
+| NWPen | 俏皮、嘴歪 | 握笔的手 |
+| No | 摇头、抬手拒绝 | 红色斜杠或摆手 |
+| SizeNS | 咬牙用力 | 身体纵向拉伸或压扁 |
+| SizeWE | 咬牙用力 | 身体横向拉伸 |
+| SizeNWSE | 咬牙绷紧 | 朝右下方向拉扯 |
+| SizeNESW | 咬牙绷紧 | 朝左下方向拉扯 |
+| SizeAll | 抱起、鼓劲 | 双臂张开 |
+| UpArrow | 微笑、抬头 | 向上箭头或仰角 |
+| Hand | 友好招手 | 抬手、指向明确 |
+
+表情强度按「静止 → 轻微等待 → 急躁 → 拒绝」递进，`Arrow` 必须是零表情的那一档；`Wait` 是整套里情绪最强的一张。
+
+## 不是人脸的参考图
+
+图片里没有脸（物体、logo、纹理、动物侧影）时，不要硬画五官。改用符号和姿态表达状态，形象本体保持不变：
+
+- 汗滴 + 怒气符号 = 急躁 / 忙碌
+- 「?」「…」气泡 = 疑惑 / 等待
+- 红色斜杠、摆手姿态 = 拒绝
+- 速度线、倾斜或拉伸 = 用力 / 移动
+- 放大缩小本体 = 提示 / 按压
+
+任何情况下都不要改变核心识别特征（主色、轮廓、标志性部件），否则 15 个状态会变成 15 个不同角色。
+
+## 可读性与验证
+
+- 32px 是最低验收线：表情在该尺寸下认不出来就算不合格，别靠放大图掩盖。
+- 验收图必须含实际尺寸，不能只给放大版；同时标出热点位置和主体遮住的区域。
+- 应用后逐项试：桌面点选、拖选文本、拖窗口边缘、悬停链接、等待光标、禁用光标。
+- 部分应用自绘指针，不跟随系统主题；这不是主题出错。
+
+## 导出说明
+
+- 单层最大 256px，`--sizes` 按需给；层数越多文件越大，一般 32/48/96/128/256 够用。
+- 每层都是 32 位 RGBA DIB，脚本不写 PNG 压缩层——Windows 对 CUR 里的 PNG 支持不稳。
+- 不要用改后缀的方式把 PNG 当 CUR。
 
 ## Standard roles
 
-Use the exact manifest keys shown here. It is fine to leave a role untouched when no approved design exists for it; never silently assign the ordinary arrow to every role. `SizeAll` covers the Windows move role, which some drag interactions use; apps can supply their own drag pointer.
+用下面这些 manifest 键，不要自创。某个角色没有确认过的设计就留空，绝不把普通箭头静默套到所有角色上。`SizeAll` 对应 Windows 的移动角色。
 
 | Registry key | User-facing role |
 | --- | --- |
@@ -38,7 +109,7 @@ Use the exact manifest keys shown here. It is fine to leave a role untouched whe
 | UpArrow | Alternate select |
 | Hand | Link select |
 
-Example `manifest.json` (use only approved roles and actual generated file names):
+示例 `manifest.json`（只写确认过的角色和实际生成的文件名）：
 
 ```json
 {
@@ -52,9 +123,6 @@ Example `manifest.json` (use only approved roles and actual generated file names
 }
 ```
 
-Convert a PNG with `python scripts/png_to_cur.py <input.png> <output.cur> --size 48 --hotspot 0,0`. Set the hotspot deliberately for each role; `0,0` is only an example for a top-left arrow tip. The converter outputs one 32-bit static image per `.cur` file. Do not rename a PNG to `.cur`.
-
 ## Application boundary
 
-Never apply a preview, an unapproved revision, or an incomplete theme by assumption. Before application, inspect the actual manifest and cursor files and identify the current Windows user. Apply only to HKCU. Do not request administrator rights or write to `C:\Windows\Cursors`. If policy blocks registry changes, explain the block and offer the approved `.cur` files for manual selection through Mouse Properties > Pointers.
-
+绝不凭假设应用预览图、未确认的改稿或不完整的主题。应用前检查实际的 manifest 与指针文件，确认当前 Windows 用户。只写 HKCU，不要管理员权限，不要写 `C:\Windows\Cursors`。如果策略阻止改注册表，说明原因，并把确认过的 `.cur` 交给用户走「鼠标属性 > 指针」手动选择。
