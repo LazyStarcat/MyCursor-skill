@@ -39,7 +39,9 @@ git clone https://github.com/LazyStarcat/MyCursor-skill.git "%USERPROFILE%\.code
 | --- | --- |
 | `scripts/compose.py` | 把任意尺寸/位置的形象 PNG 归一化到 256 画布，固定热点：`python scripts/compose.py raw/Wait.png theme/Wait.png --anchor 18,22 --fill 0.8`。主体放不下会报错并给出溢出像素 |
 | `scripts/png_to_cur.py` | 单张 PNG 画布转多尺寸 32 位静态 `.cur`：`python scripts/png_to_cur.py in.png out.cur --hotspot 18,22 --sizes 32,48,96,128,256`。`--hotspot` 用源画布像素坐标，脚本按每层自动换算；`--size 48` 是单尺寸简写 |
-| `scripts/apply_cursors.py` | `apply <绝对路径 manifest.json> --confirmed` 应用并备份；`restore <备份 json>` 还原 |
+| `scripts/apply_cursors.py` | `apply <绝对路径 manifest.json> --confirmed [--base-size 96]` 应用并备份，同时注册命名方案；`watch <manifest> --confirmed` 常驻守护，指针大小被拖动后自动改回；`status [manifest]` 只读诊断；`restore <备份 json>` 还原（含方案名与基准尺寸） |
+
+**为什么改指针大小会变回默认**：Windows 拖「更改指针大小」时会按新尺寸重造 `%LOCALAPPDATA%\Microsoft\Windows\Cursors\*_eoa.cur` 并改写全部角色值；自定义主题没有注册成命名方案时，它按 Windows Aero 重造。所以脚本做了三层：多层 `.cur`（32–256，任何尺寸都有清晰的层）、注册命名方案 + 写 `CursorBaseSize`、`watch` 每 2 秒比对后自动修复。`status` 里看到角色指向 `_eoa.cur` 就是被重造过。
 
 生成不是一次出 15 张：一张最多 4 个状态（2×2），分 4 批，第一批先定方向；`Arrow` 直接用你上传的原图，落位由 `compose.py` 统一，所以模型把角色画在画面哪个角落都不会影响热点。
 
@@ -49,6 +51,9 @@ git clone https://github.com/LazyStarcat/MyCursor-skill.git "%USERPROFILE%\.code
 
 - 多尺寸 CUR 生成与校验已用合成测试图验证：一次导出 5 层（32/48/96/128/256），每层热点按画布坐标等比换算，Pillow 能正常回读，`apply_cursors.py` 的校验通过，热点越界的坏文件会被拒绝。
 - `compose.py` 已验证落位不变性：同一形象分别按「紧贴画布」和「小尺寸偏右下」两种画法生成，归一化后边界框与热点完全一致（掩膜 IoU 0.991）；主体放不下时按溢出像素报错而不是静默裁切。
+- 尺寸相关的纯逻辑已单测：方案字符串按 Windows 的 15 个角色固定顺序拼接、漂移检测能分别识别「角色值被改」「基准尺寸变了」「方案名被换」，`layer_sizes` 能读出多层 CUR 的实际层。
+- `status` 已在本机实测（只读）：正确报出 `CursorBaseSize=80`、方案名 `Windows Aero`，并把 15 个 `_eoa.cur` 标成「被 Windows 重造」。
+- **未验证**：真正应用一套主题、以及 `watch` 的自动修复循环——本机还没有生成过指针素材。`Scheme Source` 的取值依赖 Windows 版本，若某个版本不认，仍靠 `watch` 兜底。
 - 尚未用真实参考图生成过 15 个表情的完整主题，也尚未在本机实际应用过。第一次真机应用建议先只做 `Arrow` 和 `Wait` 两个角色，确认大小、遮挡和精度能接受，再补齐整套。
 - 指针实际显示大小由 Windows 的指针大小设置决定，系统会挑最接近的层再缩放；部分应用和游戏自绘指针，可能不跟随或直接忽略大图指针。
 - 单击、双击的独立视觉特效需要常驻程序，不属于 Windows 静态系统指针，本 Skill 不覆盖。

@@ -21,8 +21,10 @@ description: Turn a user's reference image into a coordinated set of large, imag
 4. 落位归一化：模型只负责形象和表情，不管画布坐标。每张产出用 `scripts/compose.py` 按固定锚点放进 256 画布，热点因此逐张一致。
 5. 出验收图：每个角色给 32px 实际尺寸、96px、以及放大细节；浅底和深底各一版；标出热点十字和主体覆盖区。等用户确认或提出修改。**图片确认不等于同意应用**，应用前单独确认。
 6. 导出：`python scripts/png_to_cur.py <png> <out.cur> --hotspot x,y --sizes 32,48,64,96,128,256`。`--hotspot` 用源画布像素坐标，脚本按每层自动换算。需要 Pillow（`python -m pip install Pillow`）。
-7. 应用：`python scripts/apply_cursors.py apply <绝对 manifest.json 路径> --confirmed`，只在用户明确同意后执行。报告备份路径。
-8. 需要时 `python scripts/apply_cursors.py restore <备份 json>` 还原。主题生效期间不要删指针文件。
+7. 应用：`python scripts/apply_cursors.py apply <绝对 manifest.json 路径> --confirmed`，只在用户明确同意后执行。报告备份路径。要连尺寸一起定就加 `--base-size 96`（写 `CursorBaseSize`）。
+8. 守护：`python scripts/apply_cursors.py watch <manifest> --confirmed`，Windows 在用户拖动指针大小后会把主题顶掉，这个循环负责改回来。不想常驻，就每次改完尺寸再 `apply` 一次。
+9. 诊断：`python scripts/apply_cursors.py status [manifest]` 只读，打印当前方案名、基准尺寸、每个角色指向哪个文件，并标出被 Windows 重造过的 `_eoa.cur`。
+10. 需要时 `python scripts/apply_cursors.py restore <备份 json>` 还原（会一并还原方案名和基准尺寸）。主题生效期间不要删指针文件。
 
 ## 批量生成策略
 
@@ -101,6 +103,7 @@ python scripts/compose.py raw/Wait.png theme/Wait.png --anchor 18,22 --fill 0.8
 - 32px 是最低验收线：表情在该尺寸下认不出来就算不合格，别靠放大图掩盖。
 - 验收图必须含实际尺寸，不能只给放大版；同时标出热点位置和主体遮住的区域。
 - 应用后逐项试：桌面点选、拖选文本、拖窗口边缘、悬停链接、等待光标、禁用光标。
+- 再拖一次「更改指针大小」，确认主题没被顶掉、并且确实跟着变大；这一步不通过就等于没做完（见「指针大小与主题丢失」）。
 - 部分应用自绘指针，不跟随系统主题；这不是主题出错。
 
 ## 导出说明
@@ -109,6 +112,20 @@ python scripts/compose.py raw/Wait.png theme/Wait.png --anchor 18,22 --fill 0.8
 - 单层最大 256px，`--sizes` 按需给；层数越多文件越大，一般 32/48/96/128/256 够用。
 - 每层都是 32 位 RGBA DIB，脚本不写 PNG 压缩层——Windows 对 CUR 里的 PNG 支持不稳。
 - 不要用改后缀的方式把 PNG 当 CUR。
+
+## 指针大小与主题丢失
+
+Windows 的「更改指针大小」（设置 > 辅助功能 > 鼠标指针和触控）会**重造整套指针**：它按新尺寸把当前方案的文件缩放成 `%LOCALAPPDATA%\Microsoft\Windows\Cursors\<role>_eoa.cur`，再把所有角色值改写过去。若当前方案只是零散的自定义值、没有注册成命名方案，它就按 Windows Aero 重造——用户看到的就是「拖一下大小，我的指针全变回默认」。
+
+所以尺寸这件事要三层一起做，不能只靠多层 `.cur`：
+
+1. **多层导出**（`--sizes 32,48,64,96,128,256`）：Windows 按 `CursorBaseSize` 挑最接近的层再缩放，任何尺寸下形象都不糊。这是「真的变大变小」，不是重新生成一套小图。
+2. **注册命名方案**：`apply` 会把主题写进 `HKCU\Control Panel\Cursors\Schemes`，并把当前方案名、`Scheme Source` 指向它。Windows 于是有一个正式的方案可以作为重造来源，而不是回落到 Aero。`--no-scheme` 可关闭。
+3. **守护进程**：`watch` 每 2 秒比对角色值与基准尺寸，一旦发现被改写就重写回来并重新加载。改大小时不用管顺序——用户拖完滑块，主题会带着新尺寸自己回来。`apply` 的 `--base-size` 则让你在应用时一次定好尺寸。
+
+排查顺序：先 `status`。角色指向 `_eoa.cur` 就说明被 Windows 重造过，直接 `apply` 或让 `watch` 修。只有 `Ours` 计数正常且方案名是自己那套时，才是真的生效。
+
+限制说清楚：`watch` 是常驻进程，关掉就不再保护；`_eoa.cur` 是 Windows 的中间产物，随时可能被清掉；`Scheme Source` 的具体取值依赖 Windows 版本行为，脚本按「用户自定义方案」写入，若系统版本不认，退回第 3 层守护仍能生效。
 
 ## Standard roles
 

@@ -1,4 +1,4 @@
-"""Apply approved static .cur files to the current Windows user, or restore a backup."""
+"""Apply approved static .cur files to the current Windows user, keep them across pointer-size changes, or restore a backup."""
 
 import argparse
 import ctypes
@@ -7,16 +7,27 @@ import os
 import shutil
 import struct
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 
-ROLES = frozenset({
+ROLES = (
     "Arrow", "Help", "AppStarting", "Wait", "Crosshair", "IBeam", "NWPen",
     "No", "SizeNS", "SizeWE", "SizeNWSE", "SizeNESW", "SizeAll", "UpArrow", "Hand",
-})
+)
+ROLE_SET = frozenset(ROLES)
 KEY_PATH = r"Control Panel\Cursors"
+SCHEMES_KEY = r"Control Panel\Cursors\Schemes"
+BASE_SIZE_VALUE = "CursorBaseSize"
+SCHEME_SOURCE_VALUE = "Scheme Source"
+DEFAULT_VALUE = ""
+MIN_BASE_SIZE = 16
+MAX_BASE_SIZE = 256
+# Where Windows writes .cur files it regenerates when the pointer size changes.
+GENERATED_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "Cursors"
+OURS_DIR_NAME = "AIWindowsCursors"
 
 
 def require_windows():
@@ -24,6 +35,22 @@ def require_windows():
         raise RuntimeError("Applying cursor settings requires Windows")
     import winreg
     return winreg
+
+
+def layer_sizes(path: Path) -> list[int]:
+    data = path.read_bytes()
+    if len(data) < 6:
+        raise ValueError(f"Invalid or incomplete CUR file: {path}")
+    _, kind, count = struct.unpack_from("<HHH", data)
+    if kind != 2 or count < 1:
+        raise ValueError(f"Expected a static CUR file: {path}")
+    sizes = []
+    for index in range(count):
+        if len(data) < 6 + 16 * (index + 1):
+            raise ValueError(f"Truncated CUR directory: {path}")
+        width = struct.unpack_from("<BBBBHHII", data, 6 + 16 * index)[0]
+        sizes.append(width or 256)
+    return sizes
 
 
 def validate_cur(path: Path) -> None:
@@ -57,7 +84,7 @@ def load_manifest(path: Path) -> dict[str, Path]:
     source_dir = path.parent.resolve()
     result = {}
     for role, filename in roles.items():
-        if role not in ROLES or not isinstance(filename, str):
+        if role not in ROLE_SET or not isinstance(filename, str):
             raise ValueError(f"Unknown role or filename: {role}")
         if Path(filename).name != filename or Path(filename).suffix.lower() != ".cur":
             raise ValueError(f"Use a .cur filename in the manifest folder: {filename}")
@@ -69,6 +96,25 @@ def load_manifest(path: Path) -> dict[str, Path]:
     return result
 
 
+def scheme_string(paths: dict[str, str]) -> str:
+    """Windows stores a scheme as comma-separated paths in this fixed order."""
+    return ",".join(paths.get(role, "") for role in ROLES)
+
+
+def detect_drift(current: dict[str, str], expected: dict[str, str], current_base, applied_base,
+                 current_name: str, scheme_name: str) -> list[str]:
+    """Return human-readable reasons the applied theme is no longer in effect."""
+    reasons = []
+    lost = sorted(role for role, path in expected.items() if current.get(role, "") != path)
+    if lost:
+        reasons.append("roles overwritten: " + ", ".join(lost))
+    if applied_base is not None and current_base != applied_base:
+        reasons.append(f"pointer base size now {current_base} (applied at {applied_base})")
+    if scheme_name and current_name != scheme_name:
+        reasons.append(f"active scheme now '{current_name or '(none)'}'")
+    return reasons
+
+
 def reload_cursors() -> None:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     function = user32.SystemParametersInfoW
@@ -78,9 +124,9 @@ def reload_cursors() -> None:
         raise OSError(ctypes.get_last_error(), "Windows could not reload cursors")
 
 
-def read_values(winreg, names):
+def read_key_values(winreg, key_path: str, names) -> list[dict]:
     values = []
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, KEY_PATH, 0, winreg.KEY_READ) as key:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
         for name in names:
             try:
                 value, kind = winreg.QueryValueEx(key, name)
@@ -90,12 +136,12 @@ def read_values(winreg, names):
     return values
 
 
-def write_values(winreg, values) -> None:
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+def write_key_values(winreg, key_path: str, values, allowed) -> None:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
         for entry in values:
             name = entry["name"]
-            if name not in ROLES:
-                raise ValueError(f"Unknown backup role: {name}")
+            if name not in allowed:
+                raise ValueError(f"Unknown value name: {name!r}")
             if entry["exists"]:
                 winreg.SetValueEx(key, name, 0, entry["kind"], entry["value"])
             else:
@@ -105,69 +151,248 @@ def write_values(winreg, values) -> None:
                     pass
 
 
-def apply(manifest_path: Path) -> None:
+def read_current(winreg) -> tuple[dict[str, str], int | None, str]:
+    roles = {}
+    base = None
+    name = ""
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, KEY_PATH, 0, winreg.KEY_READ) as key:
+        for role in ROLES:
+            try:
+                roles[role], _ = winreg.QueryValueEx(key, role)
+            except FileNotFoundError:
+                roles[role] = ""
+        for value_name, target in ((BASE_SIZE_VALUE, "base"), (DEFAULT_VALUE, "name")):
+            try:
+                value, _ = winreg.QueryValueEx(key, value_name)
+            except FileNotFoundError:
+                value = None
+            if target == "base":
+                base = value
+            else:
+                name = value or ""
+    return roles, base, name
+
+
+def write_base_size(winreg, size: int) -> None:
+    if not MIN_BASE_SIZE <= size <= MAX_BASE_SIZE:
+        raise ValueError(f"Base size must be between {MIN_BASE_SIZE} and {MAX_BASE_SIZE}")
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, BASE_SIZE_VALUE, 0, winreg.REG_DWORD, size)
+
+
+def register_scheme(winreg, name: str, paths: dict[str, str]) -> None:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, SCHEMES_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, name, 0, winreg.REG_SZ, scheme_string(paths))
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, DEFAULT_VALUE, 0, winreg.REG_SZ, name)
+        winreg.SetValueEx(key, SCHEME_SOURCE_VALUE, 0, winreg.REG_DWORD, 1)
+
+
+def apply(manifest_path: Path, base_size: int | None = None, scheme_name: str = "MyCursor-skill",
+          register: bool = True) -> dict:
     winreg = require_windows()
     sources = load_manifest(manifest_path.resolve(strict=True))
     local_app_data = os.environ.get("LOCALAPPDATA")
     if not local_app_data:
         raise RuntimeError("LOCALAPPDATA is unavailable")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    pack_dir = Path(local_app_data) / "AIWindowsCursors" / "packs" / f"{stamp}-{uuid4().hex[:8]}"
+    pack_dir = Path(local_app_data) / OURS_DIR_NAME / "packs" / f"{stamp}-{uuid4().hex[:8]}"
     pack_dir.mkdir(parents=True)
-    original = read_values(winreg, sources.keys())
-    backup_path = pack_dir / "backup.json"
-    backup_path.write_text(json.dumps({"version": 1, "values": original}, ensure_ascii=False, indent=2), encoding="utf-8")
-    updates = []
+
+    role_backup = read_key_values(winreg, KEY_PATH, sources.keys())
+    extra_backup = read_key_values(winreg, KEY_PATH, (BASE_SIZE_VALUE, SCHEME_SOURCE_VALUE, DEFAULT_VALUE))
+    scheme_existed = False
+    scheme_old = None
+    if register:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SCHEMES_KEY, 0, winreg.KEY_READ) as key:
+                scheme_old, _ = winreg.QueryValueEx(key, scheme_name)
+                scheme_existed = True
+        except FileNotFoundError:
+            scheme_existed = False
+
+    applied: dict[str, str] = {}
     for role, source in sources.items():
         target = pack_dir / f"{role}.cur"
         shutil.copy2(source, target)
         validate_cur(target)
-        updates.append({"name": role, "exists": True, "kind": winreg.REG_SZ, "value": str(target)})
+        applied[role] = str(target)
+
+    backup_path = pack_dir / "backup.json"
+    backup_path.write_text(json.dumps({
+        "version": 2,
+        "values": role_backup,
+        "extra": extra_backup,
+        "scheme": {"name": scheme_name, "existed": scheme_existed, "value": scheme_old},
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    previous_base = next((item.get("value") for item in extra_backup if item["name"] == BASE_SIZE_VALUE), None)
     try:
-        write_values(winreg, updates)
+        if base_size is not None:
+            write_base_size(winreg, base_size)
+        write_key_values(winreg, KEY_PATH, [
+            {"name": role, "exists": True, "kind": winreg.REG_SZ, "value": path}
+            for role, path in applied.items()
+        ], ROLE_SET)
+        if register:
+            register_scheme(winreg, scheme_name, applied)
         reload_cursors()
     except Exception:
-        write_values(winreg, original)
+        write_key_values(winreg, KEY_PATH, role_backup, ROLE_SET)
+        write_key_values(winreg, KEY_PATH, extra_backup, {BASE_SIZE_VALUE, SCHEME_SOURCE_VALUE, DEFAULT_VALUE})
         reload_cursors()
         raise
-    print(f"Applied {len(updates)} cursor roles to the current user")
+
+    active_base = base_size if base_size is not None else previous_base
+    thin = [role for role, path in applied.items()
+            if active_base and max(layer_sizes(Path(path))) < active_base]
+    print(f"Applied {len(applied)} cursor roles to the current user")
+    print(f"Pointer base size: {active_base if active_base else 'unset (Windows default)'}")
+    if register:
+        print(f"Registered scheme: {scheme_name}")
+    if thin:
+        print("Warning: layers smaller than the base size, Windows will upscale these: " + ", ".join(sorted(thin)))
     print(f"Backup: {backup_path}")
     print(f"Cursor files: {pack_dir}")
+    print("If the pointer size slider replaces these later, run 'watch' or apply again.")
+    return {"pack_dir": pack_dir, "roles": applied, "base_size": active_base, "scheme_name": scheme_name}
+
+
+def repair(data: dict) -> None:
+    """Re-assert an already applied theme without touching the pointer base size."""
+    winreg = require_windows()
+    applied = {role: path for role, path in data["roles"].items() if Path(path).is_file()}
+    if not applied:
+        raise RuntimeError("Cursor files are gone; apply the theme again")
+    write_key_values(winreg, KEY_PATH, [
+        {"name": role, "exists": True, "kind": winreg.REG_SZ, "value": path}
+        for role, path in applied.items()
+    ], ROLE_SET)
+    if data["scheme_name"]:
+        register_scheme(winreg, data["scheme_name"], applied)
+    reload_cursors()
 
 
 def restore(backup_path: Path) -> None:
     winreg = require_windows()
     backup = json.loads(backup_path.resolve(strict=True).read_text(encoding="utf-8"))
     values = backup.get("values")
-    if backup.get("version") != 1 or not isinstance(values, list) or not values:
+    version = backup.get("version")
+    if version not in (1, 2) or not isinstance(values, list) or not values:
         raise ValueError("Invalid backup format")
-    if any(not isinstance(item, dict) or item.get("name") not in ROLES or
+    if any(not isinstance(item, dict) or item.get("name") not in ROLE_SET or
            not isinstance(item.get("exists"), bool) for item in values):
         raise ValueError("Invalid backup roles")
-    write_values(winreg, values)
+    write_key_values(winreg, KEY_PATH, values, ROLE_SET)
+    extra = backup.get("extra")
+    if version == 2 and isinstance(extra, list):
+        write_key_values(winreg, KEY_PATH, extra, {BASE_SIZE_VALUE, SCHEME_SOURCE_VALUE, DEFAULT_VALUE})
+    scheme = backup.get("scheme")
+    if version == 2 and isinstance(scheme, dict) and scheme.get("name"):
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, SCHEMES_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if scheme.get("existed") and isinstance(scheme.get("value"), str):
+                winreg.SetValueEx(key, scheme["name"], 0, winreg.REG_SZ, scheme["value"])
+            else:
+                try:
+                    winreg.DeleteValue(key, scheme["name"])
+                except FileNotFoundError:
+                    pass
     reload_cursors()
     print(f"Restored {len(values)} cursor roles from {backup_path}")
+
+
+def status(manifest_path: Path | None) -> None:
+    winreg = require_windows()
+    roles, base, name = read_current(winreg)
+    print(f"Active scheme: {name or '(none)'}")
+    print(f"Pointer base size: {base if base is not None else 'unset (Windows default)'}")
+    if manifest_path is not None:
+        wanted = set(load_manifest(manifest_path.resolve(strict=True)))
+        print(f"Manifest covers: {', '.join(sorted(wanted))}")
+    else:
+        wanted = set()
+    generated = []
+    ours = []
+    for role in ROLES:
+        path = roles[role]
+        marker = ""
+        if path and Path(path).name.endswith("_eoa.cur") and "Microsoft\\Windows\\Cursors" in path:
+            marker = "  <- regenerated by Windows (size slider)"
+            generated.append(role)
+        elif path and OURS_DIR_NAME in path:
+            marker = "  <- ours"
+            ours.append(role)
+        elif wanted and role in wanted:
+            marker = "  <- expected ours, currently replaced"
+        print(f"  {role:<12} {path or '(unset)'}{marker}")
+    print(f"Ours: {len(ours)}   Windows-regenerated: {len(generated)}")
+    if generated:
+        print("Verdict: the size slider replaced the theme. Re-apply, then keep 'watch' running.")
+
+
+def watch(manifest_path: Path, interval: float, once: bool) -> None:
+    data = apply(manifest_path)
+    print(f"Watching every {interval:g}s for pointer-size resets; Ctrl+C to stop.")
+    checks = 0
+    while True:
+        winreg = require_windows()
+        roles, base, name = read_current(winreg)
+        reasons = detect_drift(roles, data["roles"], base, data["base_size"], name, data["scheme_name"])
+        if reasons:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] drift detected: " + "; ".join(reasons))
+            repair(data)
+            data["base_size"] = base
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] theme re-applied at base size {base}")
+        checks += 1
+        if once:
+            print(f"Single check done ({checks}); no repair needed." if not reasons else "Single check done.")
+            return
+        time.sleep(interval)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
+
     apply_parser = subcommands.add_parser("apply")
     apply_parser.add_argument("manifest", type=Path)
     apply_parser.add_argument("--confirmed", action="store_true", help="User approved applying this theme")
-    subcommands.add_parser("restore").add_argument("backup", type=Path)
+    apply_parser.add_argument("--base-size", type=int, default=None,
+                              help=f"write CursorBaseSize ({MIN_BASE_SIZE}-{MAX_BASE_SIZE}) to set the pointer size with the theme")
+    apply_parser.add_argument("--scheme-name", default="MyCursor-skill", help="named scheme shown in Mouse Properties")
+    apply_parser.add_argument("--no-scheme", action="store_true", help="skip registering a named scheme")
+
+    restore_parser = subcommands.add_parser("restore")
+    restore_parser.add_argument("backup", type=Path)
+
+    status_parser = subcommands.add_parser("status")
+    status_parser.add_argument("manifest", type=Path, nargs="?")
+
+    watch_parser = subcommands.add_parser("watch")
+    watch_parser.add_argument("manifest", type=Path)
+    watch_parser.add_argument("--confirmed", action="store_true", help="User approved applying and keeping this theme")
+    watch_parser.add_argument("--interval", type=float, default=2.0, help="seconds between checks")
+    watch_parser.add_argument("--once", action="store_true", help="check a single time and exit")
+
     args = parser.parse_args()
     if args.command == "apply":
         if not args.confirmed:
             raise ValueError("Apply requires --confirmed after the user approves the theme")
-        apply(args.manifest)
-    else:
+        apply(args.manifest, args.base_size, args.scheme_name, not args.no_scheme)
+    elif args.command == "restore":
         restore(args.backup)
+    elif args.command == "status":
+        status(args.manifest)
+    else:
+        if not args.confirmed:
+            raise ValueError("Watch requires --confirmed after the user approves the theme")
+        watch(args.manifest, args.interval, args.once)
 
 
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        print("Stopped watching")
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         raise SystemExit(f"Error: {exc}") from exc
-
