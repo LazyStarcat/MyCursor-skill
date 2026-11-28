@@ -1,4 +1,4 @@
-"""Apply approved static .cur files to the current Windows user, keep them across pointer-size changes, or restore a backup."""
+"""Apply approved static .cur files to the current Windows user, keep them across pointer-size changes, restore a backup, or reset to a built-in scheme."""
 
 import argparse
 import ctypes
@@ -20,11 +20,16 @@ ROLES = (
 ROLE_SET = frozenset(ROLES)
 KEY_PATH = r"Control Panel\Cursors"
 SCHEMES_KEY = r"Control Panel\Cursors\Schemes"
+HKLM_SCHEMES_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Control Panel\Cursors\Schemes"
 BASE_SIZE_VALUE = "CursorBaseSize"
 SCHEME_SOURCE_VALUE = "Scheme Source"
 DEFAULT_VALUE = ""
 MIN_BASE_SIZE = 16
 MAX_BASE_SIZE = 256
+DEFAULT_SCHEME = "Windows Aero"
+DEFAULT_BASE_SIZE = 32
+# The built-in Aero scheme leaves these two empty; fall back to the classic files.
+CLASSIC_FALLBACKS = {"Crosshair": "cross_r.cur", "IBeam": "beam_r.cur"}
 # Where Windows writes .cur files it regenerates when the pointer size changes.
 GENERATED_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "Cursors"
 OURS_DIR_NAME = "AIWindowsCursors"
@@ -185,7 +190,62 @@ def register_scheme(winreg, name: str, paths: dict[str, str]) -> None:
         winreg.SetValueEx(key, name, 0, winreg.REG_SZ, scheme_string(paths))
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
         winreg.SetValueEx(key, DEFAULT_VALUE, 0, winreg.REG_SZ, name)
-        winreg.SetValueEx(key, SCHEME_SOURCE_VALUE, 0, winreg.REG_DWORD, 1)
+        # 2 is what both the built-in Aero scheme and installed third-party schemes carry on Windows 10/11.
+        winreg.SetValueEx(key, SCHEME_SOURCE_VALUE, 0, winreg.REG_DWORD, 2)
+
+
+def builtin_scheme_paths(winreg, name: str) -> list[str]:
+    """Read a built-in scheme from HKLM, keeping empty slots so positions stay aligned with ROLES."""
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, HKLM_SCHEMES_KEY, 0, winreg.KEY_READ) as key:
+        value, _ = winreg.QueryValueEx(key, name)
+    entries = [os.path.expandvars(item.strip()) for item in str(value).split(",")]
+    # The tail is a localized-name reference such as @C:\WINDOWS\system32\main.cpl,-1020
+    return [item for item in entries if not item.startswith("@")]
+
+
+def reset(scheme: str = DEFAULT_SCHEME, reset_size: bool = False, dry_run: bool = False) -> None:
+    """Restore a built-in Windows scheme, e.g. 'Windows Aero'."""
+    winreg = require_windows()
+    entries = builtin_scheme_paths(winreg, scheme)
+    if not any(entries):
+        raise ValueError(f"Built-in scheme is empty or unknown: {scheme}")
+    cursors_root = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Cursors"
+    updates = []
+    skipped = []
+    for index, role in enumerate(ROLES):
+        entry = entries[index] if index < len(entries) else ""
+        if not entry:
+            fallback = CLASSIC_FALLBACKS.get(role)
+            candidate = cursors_root / fallback if fallback else None
+            if candidate is None or not candidate.is_file():
+                skipped.append(role)
+                continue
+            entry = str(candidate)
+        if not Path(entry).is_file():
+            raise ValueError(f"Built-in scheme file is missing: {entry}")
+        updates.append({"name": role, "exists": True, "kind": winreg.REG_SZ, "value": entry})
+    size = DEFAULT_BASE_SIZE if reset_size else None
+    if dry_run:
+        print(f"Would reset {len(updates)} roles to '{scheme}':")
+        for item in updates:
+            print(f"  {item['name']:<12} {item['value']}")
+        if skipped:
+            print("Left untouched (no built-in file): " + ", ".join(skipped))
+        print(f"Would set scheme name '{scheme}' and pointer size "
+              f"{size if size is not None else '(unchanged)'}")
+        return
+    write_key_values(winreg, KEY_PATH, updates, ROLE_SET)
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, DEFAULT_VALUE, 0, winreg.REG_SZ, scheme)
+        winreg.SetValueEx(key, SCHEME_SOURCE_VALUE, 0, winreg.REG_DWORD, 2)
+        if size is not None:
+            winreg.SetValueEx(key, BASE_SIZE_VALUE, 0, winreg.REG_DWORD, size)
+    reload_cursors()
+    print(f"Reset {len(updates)} roles to '{scheme}'")
+    if skipped:
+        print("Left untouched (no built-in file): " + ", ".join(skipped))
+    print("Pointer size: " + (str(size) if size is not None else "unchanged"))
+    print("Other saved schemes are kept; pick them again in Mouse Properties if needed.")
 
 
 def apply(manifest_path: Path, base_size: int | None = None, scheme_name: str = "MyCursor-skill",
@@ -368,6 +428,12 @@ def main() -> None:
     status_parser = subcommands.add_parser("status")
     status_parser.add_argument("manifest", type=Path, nargs="?")
 
+    reset_parser = subcommands.add_parser("reset", help="restore a built-in Windows scheme in one command")
+    reset_parser.add_argument("--scheme", default=DEFAULT_SCHEME, help=f"built-in scheme name, default '{DEFAULT_SCHEME}'")
+    reset_parser.add_argument("--reset-size", action="store_true",
+                              help=f"also set the pointer base size back to {DEFAULT_BASE_SIZE}")
+    reset_parser.add_argument("--dry-run", action="store_true", help="print what would change, write nothing")
+
     watch_parser = subcommands.add_parser("watch")
     watch_parser.add_argument("manifest", type=Path)
     watch_parser.add_argument("--confirmed", action="store_true", help="User approved applying and keeping this theme")
@@ -383,6 +449,8 @@ def main() -> None:
         restore(args.backup)
     elif args.command == "status":
         status(args.manifest)
+    elif args.command == "reset":
+        reset(args.scheme, args.reset_size, args.dry_run)
     else:
         if not args.confirmed:
             raise ValueError("Watch requires --confirmed after the user approves the theme")
