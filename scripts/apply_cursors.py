@@ -28,6 +28,12 @@ MIN_BASE_SIZE = 16
 MAX_BASE_SIZE = 256
 DEFAULT_SCHEME = "Windows Aero"
 DEFAULT_BASE_SIZE = 32
+# The Windows pointer-size slider has 15 steps; step 1 is 32px and each step adds 16px.
+SIZE_STEP_MIN = 1
+SIZE_STEP_MAX = 15
+SIZE_STEP_PX = 16
+SIZE_STEP_BASE = 32
+DEFAULT_SIZE_STEP = 3
 # The built-in Aero scheme leaves these two empty; fall back to the classic files.
 CLASSIC_FALLBACKS = {"Crosshair": "cross_r.cur", "IBeam": "beam_r.cur"}
 # Where Windows writes .cur files it regenerates when the pointer size changes.
@@ -178,6 +184,27 @@ def read_current(winreg) -> tuple[dict[str, str], int | None, str]:
     return roles, base, name
 
 
+def size_for_step(step: int) -> int:
+    """Convert the Windows 1-15 pointer-size slider position to CursorBaseSize pixels."""
+    if not SIZE_STEP_MIN <= step <= SIZE_STEP_MAX:
+        raise ValueError(f"Pointer size step must be between {SIZE_STEP_MIN} and {SIZE_STEP_MAX}")
+    return SIZE_STEP_BASE + SIZE_STEP_PX * (step - SIZE_STEP_MIN)
+
+
+def step_for_size(size: int | None) -> int | None:
+    if size is None:
+        return None
+    step = round((size - SIZE_STEP_BASE) / SIZE_STEP_PX) + SIZE_STEP_MIN
+    return step if SIZE_STEP_MIN <= step <= SIZE_STEP_MAX else None
+
+
+def describe_size(size: int | None) -> str:
+    if size is None:
+        return "unset (Windows default)"
+    step = step_for_size(size)
+    return f"{size}px (slider step {step} of {SIZE_STEP_MAX})" if step else f"{size}px"
+
+
 def write_base_size(winreg, size: int) -> None:
     if not MIN_BASE_SIZE <= size <= MAX_BASE_SIZE:
         raise ValueError(f"Base size must be between {MIN_BASE_SIZE} and {MAX_BASE_SIZE}")
@@ -244,13 +271,15 @@ def reset(scheme: str = DEFAULT_SCHEME, reset_size: bool = False, dry_run: bool 
     print(f"Reset {len(updates)} roles to '{scheme}'")
     if skipped:
         print("Left untouched (no built-in file): " + ", ".join(skipped))
-    print("Pointer size: " + (str(size) if size is not None else "unchanged"))
+    print("Pointer size: " + (describe_size(size) if size is not None else "unchanged"))
     print("Other saved schemes are kept; pick them again in Mouse Properties if needed.")
 
 
 def apply(manifest_path: Path, base_size: int | None = None, scheme_name: str = "MyCursor-skill",
-          register: bool = True) -> dict:
+          register: bool = True, keep_size: bool = False) -> dict:
     winreg = require_windows()
+    if base_size is None and not keep_size:
+        base_size = size_for_step(DEFAULT_SIZE_STEP)
     sources = load_manifest(manifest_path.resolve(strict=True))
     local_app_data = os.environ.get("LOCALAPPDATA")
     if not local_app_data:
@@ -307,7 +336,9 @@ def apply(manifest_path: Path, base_size: int | None = None, scheme_name: str = 
     thin = [role for role, path in applied.items()
             if active_base and max(layer_sizes(Path(path))) < active_base]
     print(f"Applied {len(applied)} cursor roles to the current user")
-    print(f"Pointer base size: {active_base if active_base else 'unset (Windows default)'}")
+    print(f"Pointer base size: {describe_size(active_base)}")
+    if active_base is not None and active_base < 64:
+        print("Note: below 64px the character badge is hard to read; raise it with --size-step or --base-size.")
     if register:
         print(f"Registered scheme: {scheme_name}")
     if thin:
@@ -365,7 +396,7 @@ def status(manifest_path: Path | None) -> None:
     winreg = require_windows()
     roles, base, name = read_current(winreg)
     print(f"Active scheme: {name or '(none)'}")
-    print(f"Pointer base size: {base if base is not None else 'unset (Windows default)'}")
+    print(f"Pointer base size: {describe_size(base)}")
     if manifest_path is not None:
         wanted = set(load_manifest(manifest_path.resolve(strict=True)))
         print(f"Manifest covers: {', '.join(sorted(wanted))}")
@@ -390,8 +421,9 @@ def status(manifest_path: Path | None) -> None:
         print("Verdict: the size slider replaced the theme. Re-apply, then keep 'watch' running.")
 
 
-def watch(manifest_path: Path, interval: float, once: bool) -> None:
-    data = apply(manifest_path)
+def watch(manifest_path: Path, interval: float, once: bool, base_size: int | None = None,
+          keep_size: bool = False) -> None:
+    data = apply(manifest_path, base_size, keep_size=keep_size)
     print(f"Watching every {interval:g}s for pointer-size resets; Ctrl+C to stop.")
     checks = 0
     while True:
@@ -417,8 +449,13 @@ def main() -> None:
     apply_parser = subcommands.add_parser("apply")
     apply_parser.add_argument("manifest", type=Path)
     apply_parser.add_argument("--confirmed", action="store_true", help="User approved applying this theme")
+    apply_parser.add_argument("--size-step", type=int, default=DEFAULT_SIZE_STEP,
+                              help=f"Windows pointer-size slider step {SIZE_STEP_MIN}-{SIZE_STEP_MAX} "
+                                   f"(default {DEFAULT_SIZE_STEP} = {size_for_step(DEFAULT_SIZE_STEP)}px)")
     apply_parser.add_argument("--base-size", type=int, default=None,
-                              help=f"write CursorBaseSize ({MIN_BASE_SIZE}-{MAX_BASE_SIZE}) to set the pointer size with the theme")
+                              help=f"write CursorBaseSize directly ({MIN_BASE_SIZE}-{MAX_BASE_SIZE}px), overrides --size-step")
+    apply_parser.add_argument("--keep-size", action="store_true",
+                              help="keep the current pointer size instead of setting --size-step")
     apply_parser.add_argument("--scheme-name", default="MyCursor-skill", help="named scheme shown in Mouse Properties")
     apply_parser.add_argument("--no-scheme", action="store_true", help="skip registering a named scheme")
 
@@ -437,6 +474,9 @@ def main() -> None:
     watch_parser = subcommands.add_parser("watch")
     watch_parser.add_argument("manifest", type=Path)
     watch_parser.add_argument("--confirmed", action="store_true", help="User approved applying and keeping this theme")
+    watch_parser.add_argument("--size-step", type=int, default=DEFAULT_SIZE_STEP,
+                              help=f"pointer-size slider step to apply first (default {DEFAULT_SIZE_STEP})")
+    watch_parser.add_argument("--keep-size", action="store_true", help="keep the current pointer size")
     watch_parser.add_argument("--interval", type=float, default=2.0, help="seconds between checks")
     watch_parser.add_argument("--once", action="store_true", help="check a single time and exit")
 
@@ -444,7 +484,11 @@ def main() -> None:
     if args.command == "apply":
         if not args.confirmed:
             raise ValueError("Apply requires --confirmed after the user approves the theme")
-        apply(args.manifest, args.base_size, args.scheme_name, not args.no_scheme)
+        if args.keep_size and args.base_size is not None:
+            raise ValueError("--keep-size and --base-size cannot be combined")
+        base_size = None if args.keep_size else (
+            args.base_size if args.base_size is not None else size_for_step(args.size_step))
+        apply(args.manifest, base_size, args.scheme_name, not args.no_scheme, keep_size=args.keep_size)
     elif args.command == "restore":
         restore(args.backup)
     elif args.command == "status":
@@ -454,7 +498,8 @@ def main() -> None:
     else:
         if not args.confirmed:
             raise ValueError("Watch requires --confirmed after the user approves the theme")
-        watch(args.manifest, args.interval, args.once)
+        base_size = None if args.keep_size else size_for_step(args.size_step)
+        watch(args.manifest, args.interval, args.once, base_size, args.keep_size)
 
 
 if __name__ == "__main__":

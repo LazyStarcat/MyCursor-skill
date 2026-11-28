@@ -21,7 +21,7 @@ description: Keep the user's real Windows pointer untouched and attach an image-
 4. 合成：`python scripts/compose.py <badge.png> <out.png> --base-cursor <该角色的原始 .cur>`。脚本把指针按边距摆好、把徽标挂到右侧，并打印 `hotspot x,y`——这个值必须原样传给下一步。
 5. 出验收图：每个角色给 32px 实际尺寸、96px、放大细节；浅底深底各一版；标出热点。等用户确认。**图片确认不等于同意应用**。
 6. 导出：`python scripts/png_to_cur.py <out.png> <out.cur> --hotspot <compose 报的 hotspot> --sizes 32,48,64,96,128,256`。需要 Pillow（`python -m pip install Pillow`）。
-7. 应用：`python scripts/apply_cursors.py apply <绝对 manifest.json 路径> --confirmed [--base-size 96]`，只在用户明确同意后执行。报告备份路径。
+7. 应用：`python scripts/apply_cursors.py apply <绝对 manifest.json 路径> --confirmed`，只在用户明确同意后执行。默认把指针大小设成第 3 档（64px）——徽标要看得清，就比默认指针大一档，这也是本 Skill 的默认观感；不想动用户尺寸加 `--keep-size`，要用别的档位加 `--size-step N`（1–15）或 `--base-size 像素`。报告备份路径。
 8. 守护：`python scripts/apply_cursors.py watch <manifest> --confirmed`，用户拖指针大小后主题被顶掉时自动改回来。
 9. 诊断：`python scripts/apply_cursors.py status [manifest]`，只读，标出被 Windows 重造过的 `_eoa.cur`。
 10. 恢复：`restore <备份 json>` 回到应用前；`reset` 一句话回到系统内置方案（见下）。
@@ -67,6 +67,37 @@ description: Keep the user's real Windows pointer untouched and attach an image-
 4. 验收图里放一张「基准 vs 本批」的并排图，肉眼能看出漂移就打回。
 5. 漂移只重画那一格或那一批，不重做整套。服装、背景、光影一律不要变。
 
+## 风格档位：抽象搞怪
+
+默认是「正常角色 + 明显表情」。用户想要更抽象、更适合短视频出圈的观感时，人物要往符号化的怪东西上靠——规则不变，但约束收紧，因为这个徽标最终只有 25px 左右：
+
+- **剪影优先**：小尺寸认得出靠轮廓，不靠细节。一个实心团块 + 2–3 个识别特征（呆毛、触角、歪角、一只独眼）。
+- **3–4 色封顶、粗描边**（徽标高度的 6%–10%），纯透明背景；渐变、噪点、细线、发丝级细节一律不要，缩到 25px 会糊成一团。
+- **表情只用三样**：眼睛形状、嘴巴角度、额外符号（汗滴、闪电、问号、×、速度线）。
+- **状态靠形状拉开差距**，不只靠脸：`Wait` 抖动线、`No` 红叉、`SizeAll` 长出四臂、`Move` 带箭头、`Help` 头顶「?」。
+- 越搞怪越要守住人物识别点，否则 15 个状态会变成 15 个不同的怪东西。
+
+提示词骨架（每批 2×2，永远带基准脸当参考图）：
+
+```
+参考图里的角色，保持完全相同的造型、配色、比例和描边粗细，只改表情和姿态。
+同一角色在一张 2×2 网格里画 4 个状态，每格只放一个角色，居中，
+纯透明背景，粗描边，无文字、无数字、无网格线、无背景、无阴影。
+{风格描述}。{本批 4 个表情}
+```
+
+`{风格描述}` 五档，按用户口味挑一档，别混用：
+
+| 档位 | 一句话风格描述 | 适用 |
+| --- | --- | --- |
+| 抽象史莱姆 | 一坨不规则半透明糖果色史莱姆，边缘抖动，两只不对称圆眼 | 最百搭，什么状态都不违和 |
+| 表情包疯批 | 粗糙马克笔手绘圆脸，线条抖动，五官略微错位，黑白加一色荧光 | 短视频出圈、梗图感最强 |
+| 几何怪 | 由 2–3 个圆角几何体拼成的无定形小人，纯色块 + 粗黑描边 | 缩到 25px 仍然清楚 |
+| 复古像素 | 8-bit 限色像素风，块状阴影，硬边无抗锯齿 | 游戏/科技感 |
+| 物件拟人 | 一颗鸡蛋/计算器/拖鞋长出小眼睛和小手 | 反差萌，单个角色最抓眼 |
+
+落地检查：把合成结果缩到 32px 看三件事——轮廓认得出来、表情方向对、和基准脸还是同一个角色。任一不成立就重画，不要靠加细节救。
+
 ## 批量生成策略
 
 15 个角色里 `Arrow` 的徽标就是基准图（通常直接复用用户参考图），需要新画的只有 14 个。**不要一次生成全部，也不要一次铺成 12/15 格大图。**
@@ -82,7 +113,8 @@ description: Keep the user's real Windows pointer untouched and attach an image-
 - 顺序固定：生图 → `compose.py`（指针 + 徽标，出 `hotspot`）→ `png_to_cur.py`（多层 `.cur`）。
 - 单层最大 256，`--sizes` 按需给；多层让 Windows 在任何指针大小下都挑到清晰的一层。
 - 每层都是 32 位 RGBA DIB，脚本不写 PNG 压缩层；不要改后缀冒充 `.cur`。
-- 徽标在 96 基准尺寸下约 38px 高；基准尺寸低于 64 时人脸会糊，建议 96 以上。
+- 默认应用时把指针大小设成**第 3 档 = 64px**（Windows 滑块 1–15 档，第 1 档 32px，每档 +16px，第 15 档 256px）。这一档比默认指针大一倍，徽标约占 25px，正是「一眼看到人物」的起点。
+- 25px 的徽标只能读出**轮廓和粗表情**，所以设计要按小尺寸画：粗描边、2–3 个特征、不要细节。想要脸清楚，让用户把档位加到 5–6 档（96–112px），徽标约 38–45px。
 
 ## 指针大小与主题丢失
 
@@ -102,7 +134,7 @@ Windows 的「更改指针大小」会按新尺寸重造 `%LOCALAPPDATA%\Microso
 python scripts/apply_cursors.py reset
 ```
 
-从 `HKLM` 的内置方案表读「Windows Aero」的真实路径写回 15 个角色（内置方案里 `Crosshair`/`IBeam` 是空的，自动补 `cross_r.cur` / `beam_r.cur`），并把方案名和 `Scheme Source` 复位。指针大小默认保持不动，要一起回到 32 加 `--reset-size`；先看效果加 `--dry-run`。用户保存过的其它方案不会被删，仍可在「鼠标属性 > 指针」里重新选择。
+从 `HKLM` 的内置方案表读「Windows Aero」的真实路径写回 15 个角色（内置方案里 `Crosshair`/`IBeam` 是空的，自动补 `cross_r.cur` / `beam_r.cur`），并把方案名和 `Scheme Source` 复位。指针大小默认保持不动，要一起回到默认的第 1 档（32px）加 `--reset-size`；先看效果加 `--dry-run`。用户保存过的其它方案不会被删，仍可在「鼠标属性 > 指针」里重新选择。
 
 ## Standard roles
 
